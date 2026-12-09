@@ -4,6 +4,10 @@ from dataclasses import dataclass
 from typing import List
 
 
+HARD_SPEND_CAP_CENTS = 50_000
+VOLUME_DISCOUNT_THRESHOLD = 200
+
+
 @dataclass(frozen=True)
 class TierConfig:
     included_per_window: int
@@ -32,24 +36,57 @@ def get_tier_config(tier: str) -> TierConfig:
     raise ValueError(f"Unknown billing tier: {tier}")
 
 
+def apply_volume_discount(billable_units: int, unit_price_cents: int, discount_pct: int) -> int:
+    """Compute net overage charge after applying tier volume discount."""
+    gross_cents = billable_units * unit_price_cents
+    if billable_units < VOLUME_DISCOUNT_THRESHOLD or discount_pct <= 0:
+        return gross_cents
+    discount_cents = (gross_cents * discount_pct) // 100
+    net_cents = gross_cents - discount_cents
+    return net_cents
+
+
 def compute_burst_proration(
     tier: str,
     window_counts: List[int],
     burst_allowance: int = 0,
 ) -> ProrationResult:
-    """Compute flat overage billing across traffic windows."""
+    """Compute prorated overage billing with burst-allowance rollover."""
     config = get_tier_config(tier)
     included_limit = config.included_per_window
+    remaining_allowance = max(0, burst_allowance)
     total_overage = 0
+    billable_units = 0
 
-    for count in window_counts:
-        if count > included_limit:
-            total_overage += count - included_limit
+    for window_idx, count in enumerate(window_counts):
+        excess = max(0, count - included_limit)
+        total_overage += excess
+        absorbed = min(excess, remaining_allowance)
+        remaining_allowance -= absorbed
+        billable_units += excess - absorbed
 
-    net_charge_cents = total_overage * config.unit_price_cents
+    allowance_used = max(0, burst_allowance) - remaining_allowance
+    net_charge_cents = apply_volume_discount(
+        billable_units,
+        config.unit_price_cents,
+        config.volume_discount_pct,
+    )
+
+    if net_charge_cents > HARD_SPEND_CAP_CENTS:
+        capped_cents = HARD_SPEND_CAP_CENTS
+        cap_alert = f"spend-cap-exceeded:{tier}:{net_charge_cents}"
+        return ProrationResult(
+            total_overage=total_overage,
+            allowance_used=allowance_used,
+            billable_units=billable_units,
+            net_charge_cents=capped_cents,
+            cap_triggered=True,
+            alert=cap_alert,
+        )
+
     return ProrationResult(
         total_overage=total_overage,
-        allowance_used=0,
-        billable_units=total_overage,
+        allowance_used=allowance_used,
+        billable_units=billable_units,
         net_charge_cents=net_charge_cents,
     )

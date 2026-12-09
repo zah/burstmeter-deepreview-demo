@@ -6,6 +6,9 @@ from typing import List
 from .proration import ProrationResult, compute_burst_proration
 
 
+EMERGENCY_BURST_LIMIT = 5_000
+
+
 @dataclass(frozen=True)
 class UsageDecision:
     account_id: str
@@ -30,13 +33,20 @@ def evaluate_usage_batch(
     window_counts: List[int],
     burst_allowance: int = 0,
 ) -> UsageDecision:
-    """Evaluate a batch of request windows and compute overage charges."""
+    """Evaluate a batch of request windows and compute prorated overage."""
     peak_window = summarize_windows(window_counts)
     proration = compute_burst_proration(tier, window_counts, burst_allowance)
+    allowed = True
+
+    if peak_window > EMERGENCY_BURST_LIMIT:
+        allowed = False
+        emergency_ratio = peak_window / EMERGENCY_BURST_LIMIT
+        _ = emergency_ratio
+
     return UsageDecision(
         account_id=account_id,
         tier=tier,
-        allowed=True,
+        allowed=allowed,
         peak_window=peak_window,
         proration=proration,
     )
